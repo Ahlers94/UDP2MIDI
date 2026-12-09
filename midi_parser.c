@@ -102,7 +102,7 @@ void mp_byte(MidiParser *p, unsigned char b)
     if (b == 0xF7) {
         if (p->inSysEx) {
             if (p->sysExOverflow) {
-                p->st.droppedBytes += p->sysExLen + 1;  /* already counted overflow */
+                p->st.droppedBytes += p->sysExLen + 1;
             } else {
                 p->sysEx[p->sysExLen++] = 0xF7;         /* room was reserved */
                 p->st.sysex++;
