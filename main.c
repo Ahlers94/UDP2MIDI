@@ -48,9 +48,10 @@
 #define RX_BURST     256       /* max datagrams drained per wake-up           */
 #define MAPPER_DATA  0xFFFFUL  /* combo item data meaning "MIDI Mapper"       */
 
-/* Winsock 1.1 (wsock32.dll) multicast option. Defined locally so a Winsock 2
+/* Winsock 1.1 (wsock32.dll) multicast options. Defined locally so a Winsock 2
    header can never slip in the wrong value (12). */
 #define WS1_IP_ADD_MEMBERSHIP 5
+#define WS1_IP_DROP_MEMBERSHIP 6
 typedef struct {
     struct in_addr imr_multiaddr;
     struct in_addr imr_interface;
@@ -109,6 +110,8 @@ static char       g_iniPath[MAX_PATH + 8];
 
 static HMIDIOUT   g_hmo = NULL;
 static SOCKET     g_sock = INVALID_SOCKET;
+static int        g_mcastJoined = 0;
+static WS1_IP_MREQ g_mcastReq;
 static HANDLE     g_thread = NULL;
 static int        g_wsaOk = 0;
 static volatile LONG g_stop = 0, g_panicReq = 0, g_resetReq = 0;
@@ -158,7 +161,9 @@ static void settings_clamp(void)
     clamp_int(&g_set.devIndex, -1, 255);
     clamp_int(&g_set.jitterMs, 0, 200);
     clamp_int(&g_set.paceGapMs, 0, 50);
-    clamp_int(&g_set.maxQueueMs, g_set.jitterMs + 5, 1000);
+    if (g_set.maxQueueMs < g_set.jitterMs + 5)
+        g_set.maxQueueMs = g_set.jitterMs + 5;
+    clamp_int(&g_set.maxQueueMs, 5, 1000);
     clamp_int(&g_set.sysExMax, 16, MP_SYSEX_MAX);
 }
 
@@ -480,7 +485,7 @@ static DWORD pace_due(DWORD now, int hasHdr, DWORD ts, int clockOnly)
         if (!g_anchored) { g_tsOffset = now - ts; g_anchored = 1; }
         due = ts + g_tsOffset + jit;
         if ((long)(due - now) < 0) {
-            /* later than the buffer allows: play now, raise latency */
+            /* later than the buffer allows: play now, re-anchor offset */
             g_tsOffset = now - ts;
             due = now;
             g_st.lateResync++;
@@ -638,7 +643,12 @@ static void get_local_ips(void)
 static void net_close(void)
 {
     if (g_sock != INVALID_SOCKET) {
-        closesocket(g_sock);          /* also leaves the multicast group */
+        if (g_mcastJoined) {
+            setsockopt(g_sock, IPPROTO_IP, WS1_IP_DROP_MEMBERSHIP,
+                       (char *)&g_mcastReq, sizeof(g_mcastReq));
+            g_mcastJoined = 0;
+        }
+        closesocket(g_sock);
         g_sock = INVALID_SOCKET;
     }
 }
@@ -672,20 +682,22 @@ static int net_open(void)
 
     strcpy(g_netMsg, "OK, unicast + broadcast");
     if (g_set.mcastOn) {
-        WS1_IP_MREQ mr;
         unsigned long grp = inet_addr(g_set.mcastGroup);
         unsigned long ifc = inet_addr(g_set.mcastIface);
         if (grp == INADDR_NONE || (ntohl(grp) & 0xF0000000UL) != 0xE0000000UL) {
             sprintf(g_netMsg, "OK, but '%.20s' is not a multicast IP", g_set.mcastGroup);
         } else {
             if (ifc == INADDR_NONE) ifc = htonl(INADDR_ANY);
-            mr.imr_multiaddr.s_addr = grp;
-            mr.imr_interface.s_addr = ifc;
+            memset(&g_mcastReq, 0, sizeof(g_mcastReq));
+            g_mcastReq.imr_multiaddr.s_addr = grp;
+            g_mcastReq.imr_interface.s_addr = ifc;
             if (setsockopt(g_sock, IPPROTO_IP, WS1_IP_ADD_MEMBERSHIP,
-                           (char *)&mr, sizeof(mr)) == SOCKET_ERROR)
+                           (char *)&g_mcastReq, sizeof(g_mcastReq)) == SOCKET_ERROR)
                 sprintf(g_netMsg, "OK, but multicast join failed (err %d)", WSAGetLastError());
-            else
+            else {
+                g_mcastJoined = 1;
                 sprintf(g_netMsg, "OK, + multicast %.20s", g_set.mcastGroup);
+            }
         }
     }
 
@@ -859,7 +871,7 @@ static void settings_from_ui(void)
             strcpy(g_set.devName, "MIDI Mapper");
         } else {
             g_set.devIndex = (int)data;
-            if (midiOutGetDevCaps(data, &caps, sizeof(caps)) == MMSYSERR_NOERROR)
+            if (midiOutGetDevCaps((UINT)data, &caps, sizeof(caps)) == MMSYSERR_NOERROR)
                 lstrcpyn(g_set.devName, caps.szPname, sizeof(g_set.devName));
         }
     }
