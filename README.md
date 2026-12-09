@@ -8,7 +8,7 @@ A Windows 95/98/ME UDP-to-MIDI receiver for routing Mac MIDI over Ethernet into 
 
 By sending MIDI over standard 10/100 Mbps Ethernet instead of physical MIDI DIN cables, a modern or vintage Mac (such as Mac OS X 10.6 Snow Leopard) can broadcast live controller and sequencer data simultaneously to one or more 30+ year old PCs equipped with FM/OPL3 or wavetable sound cards.
 
-### Typical Signal & Network Chain
+### Example Signal & Network Chain
 
 ```text
 [Yamaha DJX] ──(MIDI)──> [M-Audio Fast Track Ultra] ──(USB)──> [Mac OS X Snow Leopard]
