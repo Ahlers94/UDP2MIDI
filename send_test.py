@@ -79,8 +79,11 @@ def t_clock(s, a, bpm=120.0, secs=4.0, burst=False):
     t0 = time.time()
     for i in range(int(secs / period)):
         target = t0 + i * period
+        rem = target - time.time()
+        if rem > 0.002:
+            time.sleep(rem - 0.001)
         while time.time() < target:
-            time.sleep(0.0005)
+            pass
         if burst and i % 2 == 0:
             continue                       # hold this clock...
         send(s, a, [0xF8])
