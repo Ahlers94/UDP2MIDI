@@ -15,7 +15,11 @@
  * locks are needed. The UI asks it for a panic / counter reset through flags.
  *
  * Win9x notes honoured here
- *   - CreateThread/_beginthreadex must get a non-NULL thread id pointer (Win95)
+ *   - CreateThread must get a non-NULL thread id pointer (Win95)
+ *   - NO C RUNTIME IS USED. Only kernel32/user32/gdi32/winmm/wsock32 imports.
+       That keeps the .exe free of msvcrt.dll (absent on retail Win95) and of
+       any CRT start-up code that may contain CMOV (illegal on Pentium/K6).
+       See the u_* helpers below and startup_nocrt.c.
  *   - InterlockedIncrement's return value is unreliable on Win95: never used
  *   - No InterlockedCompareExchange / InterlockedExchangeAdd (not on Win95)
  *   - MIDIHDR + SysEx buffers come from GlobalAlloc(GMEM_MOVEABLE|GMEM_SHARE),
@@ -28,10 +32,6 @@
 #include <windows.h>
 #include <mmsystem.h>
 #include <winsock.h>
-#include <process.h>
-#include <stdio.h>
-#include <stdlib.h>
-#include <string.h>
 #include "midi_parser.h"
 
 #ifdef _MSC_VER
@@ -121,6 +121,74 @@ static char       g_midiMsg[128] = "not open";
 static char       g_localIps[64] = "unknown";
 
 /* ------------------------------------------------------------------ */
+/* Tiny runtime helpers (this program links no C runtime)              */
+/* ------------------------------------------------------------------ */
+
+static unsigned u_strlen(const char *s)
+{
+    unsigned n = 0;
+    while (s[n]) n++;
+    return n;
+}
+
+/* Bounded copy, always NUL-terminates (cap >= 1). */
+static void u_strlcpy(char *d, const char *s, unsigned cap)
+{
+    unsigned i = 0;
+    if (!cap) return;
+    while (i + 1 < cap && s[i]) { d[i] = s[i]; i++; }
+    d[i] = 0;
+}
+
+static void u_strlcat(char *d, const char *s, unsigned cap)
+{
+    unsigned n = u_strlen(d);
+    if (n + 1 < cap) u_strlcpy(d + n, s, cap - n);
+}
+
+static char *u_strrchr(const char *s, int c)
+{
+    const char *r = 0;
+    for (;; s++) {
+        if (*s == (char)c) r = s;
+        if (!*s) break;
+    }
+    return (char *)r;
+}
+
+static int u_strcmp(const char *a, const char *b)
+{
+    while (*a && *a == *b) { a++; b++; }
+    return (int)(unsigned char)*a - (int)(unsigned char)*b;
+}
+
+static int u_atoi(const char *s)
+{
+    int neg = 0;
+    long v = 0;
+    while (*s == ' ' || *s == '\t') s++;
+    if (*s == '-') { neg = 1; s++; } else if (*s == '+') s++;
+    while (*s >= '0' && *s <= '9') {
+        if (v < 100000000L) v = v * 10 + (*s - '0');   /* saturate, never overflow */
+        s++;
+    }
+    return (int)(neg ? -v : v);
+}
+
+static void u_memcpy(void *d, const void *s, unsigned n)
+{
+    unsigned char *dp = (unsigned char *)d;
+    const unsigned char *sp = (const unsigned char *)s;
+    while (n--) *dp++ = *sp++;
+}
+
+static void u_memset(void *d, int c, unsigned n)
+{
+    unsigned char *dp = (unsigned char *)d;
+    while (n--) *dp++ = (unsigned char)c;
+}
+
+/* ------------------------------------------------------------------ */
 /* INI file (same name as the .exe, in the .exe's directory)           */
 /* ------------------------------------------------------------------ */
 
@@ -128,10 +196,11 @@ static void make_ini_path(void)
 {
     char *slash, *dot;
     GetModuleFileName(NULL, g_iniPath, MAX_PATH);
-    slash = strrchr(g_iniPath, '\\');
-    dot   = strrchr(g_iniPath, '.');
-    if (dot && (!slash || dot > slash)) strcpy(dot, ".ini");
-    else                                strcat(g_iniPath, ".ini");
+    g_iniPath[MAX_PATH - 1] = 0;
+    slash = u_strrchr(g_iniPath, '\\');
+    dot   = u_strrchr(g_iniPath, '.');
+    if (dot && (!slash || dot > slash)) *dot = 0;
+    u_strlcat(g_iniPath, ".ini", sizeof(g_iniPath));
 }
 
 /* GetPrivateProfileInt can't return negatives, so parse the string. */
@@ -139,13 +208,13 @@ static int ini_get_int(const char *sec, const char *key, int def)
 {
     char b[32];
     GetPrivateProfileString(sec, key, "", b, sizeof(b), g_iniPath);
-    return b[0] ? atoi(b) : def;
+    return b[0] ? u_atoi(b) : def;
 }
 
 static void ini_put_int(const char *sec, const char *key, int v)
 {
     char b[16];
-    sprintf(b, "%d", v);
+    wsprintf(b, "%d", v);
     WritePrivateProfileString(sec, key, b, g_iniPath);
 }
 
@@ -217,6 +286,7 @@ typedef struct {
 
 static SxSlot g_sx[SX_SLOTS];
 static int    g_sxNext = 0;
+static int    g_sxOk = 0;        /* all SX_SLOTS allocated */
 
 static void midi_err(MMRESULT r)
 {
@@ -244,7 +314,7 @@ static void sx_free(void)
     for (i = 0; i < SX_SLOTS; i++) {
         if (g_sx[i].hHdr) { GlobalUnlock(g_sx[i].hHdr); GlobalFree(g_sx[i].hHdr); }
         if (g_sx[i].hBuf) { GlobalUnlock(g_sx[i].hBuf); GlobalFree(g_sx[i].hBuf); }
-        memset(&g_sx[i], 0, sizeof(g_sx[i]));
+        u_memset(&g_sx[i], 0, sizeof(g_sx[i]));
     }
 }
 
@@ -283,7 +353,7 @@ static void midi_long(const unsigned char *d, unsigned int len)
     int i;
     MMRESULT r;
 
-    if (!g_hmo || !g_sx[0].hdr || len == 0 || len > MP_SYSEX_MAX) return;
+    if (!g_hmo || !g_sxOk || len == 0 || len > MP_SYSEX_MAX) return;
 
     t0 = timeGetTime();
     for (;;) {
@@ -300,7 +370,7 @@ static void midi_long(const unsigned char *d, unsigned int len)
     }
     if (!s) { midi_err(MIDIERR_NOTREADY); return; }
 
-    memcpy(s->buf, d, len);
+    u_memcpy(s->buf, d, len);
     s->hdr->lpData          = s->buf;
     s->hdr->dwBufferLength  = len;
     s->hdr->dwBytesRecorded = len;
@@ -346,7 +416,7 @@ static void midi_close(void)
     }
     midiOutClose(g_hmo);
     g_hmo = NULL;
-    strcpy(g_midiMsg, "closed");
+    u_strlcpy(g_midiMsg, "closed", sizeof(g_midiMsg));
 }
 
 static void midi_open(void)
@@ -354,16 +424,19 @@ static void midi_open(void)
     UINT id = (g_set.devIndex < 0) ? MIDI_MAPPER : (UINT)g_set.devIndex;
     MMRESULT r;
     char err[MAXERRORLENGTH];
+    char t[64];
 
     midi_close();
     r = midiOutOpen(&g_hmo, id, 0, 0, CALLBACK_NULL);
     if (r != MMSYSERR_NOERROR) {
         g_hmo = NULL;
         midiOutGetErrorText(r, err, sizeof(err));
-        sprintf(g_midiMsg, "OPEN FAILED: %.60s", err);
+        u_strlcpy(t, err, 61);
+        wsprintf(g_midiMsg, "OPEN FAILED: %s", t);
         return;
     }
-    sprintf(g_midiMsg, "%.40s (open)", g_set.devName[0] ? g_set.devName : "device");
+    u_strlcpy(t, g_set.devName[0] ? g_set.devName : "device", 41);
+    wsprintf(g_midiMsg, "%s (open)", t);
 }
 
 /* ------------------------------------------------------------------ */
@@ -443,7 +516,7 @@ static void q_push(DWORD due, const unsigned char *p, int n, DWORD now)
     s = &g_q[(g_qHead + g_qCount) % QSLOTS];
     s->due = due;
     s->len = (unsigned short)n;
-    memcpy(s->data, p, (size_t)n);
+    u_memcpy(s->data, p, (size_t)n);
     g_qCount++;
     g_st.qDepth = g_qCount;
 }
@@ -565,13 +638,13 @@ static void handle_packet(const unsigned char *p, int n, DWORD now)
 static void reset_counters(void)
 {
     LONG sender = g_st.lastSender;
-    memset((void *)&g_st, 0, sizeof(g_st));
+    u_memset((void *)&g_st, 0, sizeof(g_st));
     g_st.lastSender = sender;
     g_st.qDepth = g_qCount;
     mp_clear_stats(&g_mp);
 }
 
-static unsigned __stdcall worker_proc(void *arg)
+static DWORD WINAPI worker_proc(LPVOID arg)
 {
     static unsigned char buf[MAX_PKT];
     struct sockaddr_in from;
@@ -632,12 +705,12 @@ static void get_local_ips(void)
     g_localIps[0] = 0;
     if (gethostname(host, sizeof(host)) == 0 && (he = gethostbyname(host)) != NULL) {
         for (i = 0; he->h_addr_list[i] && i < 3; i++) {
-            memcpy(&a, he->h_addr_list[i], 4);
-            if (i) strcat(g_localIps, ", ");
-            strcat(g_localIps, inet_ntoa(a));
+            u_memcpy(&a, he->h_addr_list[i], 4);
+            if (i) u_strlcat(g_localIps, ", ", sizeof(g_localIps));
+            u_strlcat(g_localIps, inet_ntoa(a), sizeof(g_localIps));
         }
     }
-    if (!g_localIps[0]) strcpy(g_localIps, "unknown");
+    if (!g_localIps[0]) u_strlcpy(g_localIps, "unknown", sizeof(g_localIps));
 }
 
 static void net_close(void)
@@ -658,45 +731,48 @@ static int net_open(void)
     struct sockaddr_in sa;
     int one = 1, rcv = 65536;
     u_long nb = 1;
+    char t[24];
 
-    if (!g_wsaOk) { strcpy(g_netMsg, "Winsock 1.1 not available"); return 0; }
+    if (!g_wsaOk) { u_strlcpy(g_netMsg, "Winsock 1.1 not available", sizeof(g_netMsg)); return 0; }
     get_local_ips();
 
     g_sock = socket(AF_INET, SOCK_DGRAM, 0);
     if (g_sock == INVALID_SOCKET) {
-        sprintf(g_netMsg, "socket() failed, error %d", WSAGetLastError());
+        wsprintf(g_netMsg, "socket() failed, error %d", WSAGetLastError());
         return 0;
     }
     setsockopt(g_sock, SOL_SOCKET, SO_REUSEADDR, (char *)&one, sizeof(one));
     setsockopt(g_sock, SOL_SOCKET, SO_RCVBUF, (char *)&rcv, sizeof(rcv));
 
-    memset(&sa, 0, sizeof(sa));
+    u_memset(&sa, 0, sizeof(sa));
     sa.sin_family      = AF_INET;
     sa.sin_port        = htons((u_short)g_set.port);
     sa.sin_addr.s_addr = htonl(INADDR_ANY);   /* unicast + broadcast */
     if (bind(g_sock, (struct sockaddr *)&sa, sizeof(sa)) == SOCKET_ERROR) {
-        sprintf(g_netMsg, "bind() to port %d failed, error %d", g_set.port, WSAGetLastError());
+        wsprintf(g_netMsg, "bind() to port %d failed, error %d", g_set.port, WSAGetLastError());
         net_close();
         return 0;
     }
 
-    strcpy(g_netMsg, "OK, unicast + broadcast");
+    u_strlcpy(g_netMsg, "OK, unicast + broadcast", sizeof(g_netMsg));
     if (g_set.mcastOn) {
         unsigned long grp = inet_addr(g_set.mcastGroup);
         unsigned long ifc = inet_addr(g_set.mcastIface);
         if (grp == INADDR_NONE || (ntohl(grp) & 0xF0000000UL) != 0xE0000000UL) {
-            sprintf(g_netMsg, "OK, but '%.20s' is not a multicast IP", g_set.mcastGroup);
+            u_strlcpy(t, g_set.mcastGroup, 21);
+            wsprintf(g_netMsg, "OK, but '%s' is not a multicast IP", t);
         } else {
             if (ifc == INADDR_NONE) ifc = htonl(INADDR_ANY);
-            memset(&g_mcastReq, 0, sizeof(g_mcastReq));
+            u_memset(&g_mcastReq, 0, sizeof(g_mcastReq));
             g_mcastReq.imr_multiaddr.s_addr = grp;
             g_mcastReq.imr_interface.s_addr = ifc;
             if (setsockopt(g_sock, IPPROTO_IP, WS1_IP_ADD_MEMBERSHIP,
                            (char *)&g_mcastReq, sizeof(g_mcastReq)) == SOCKET_ERROR)
-                sprintf(g_netMsg, "OK, but multicast join failed (err %d)", WSAGetLastError());
+                wsprintf(g_netMsg, "OK, but multicast join failed (err %d)", WSAGetLastError());
             else {
                 g_mcastJoined = 1;
-                sprintf(g_netMsg, "OK, + multicast %.20s", g_set.mcastGroup);
+                u_strlcpy(t, g_set.mcastGroup, 21);
+                wsprintf(g_netMsg, "OK, + multicast %s", t);
             }
         }
     }
@@ -713,7 +789,8 @@ static void bridge_stop(void)
 {
     if (g_thread) {
         g_stop = 1;
-        WaitForSingleObject(g_thread, 3000);
+        if (WaitForSingleObject(g_thread, 5000) == WAIT_TIMEOUT)
+            TerminateThread(g_thread, 1);   /* last resort: worker wedged in a driver */
         CloseHandle(g_thread);
         g_thread = NULL;
     }
@@ -723,7 +800,7 @@ static void bridge_stop(void)
 
 static void bridge_start(void)
 {
-    unsigned tid;   /* Win95 requires a valid thread-id pointer */
+    DWORD tid;      /* Win95 requires a valid thread-id pointer */
 
     bridge_stop();
     mp_reset(&g_mp);
@@ -734,9 +811,9 @@ static void bridge_start(void)
     if (!net_open()) return;
 
     g_stop = 0;
-    g_thread = (HANDLE)_beginthreadex(NULL, 0, worker_proc, NULL, 0, &tid);
+    g_thread = CreateThread(NULL, 0, worker_proc, NULL, 0, &tid);
     if (!g_thread) {
-        strcpy(g_netMsg, "could not start network thread");
+        u_strlcpy(g_netMsg, "could not start network thread", sizeof(g_netMsg));
         net_close();
         return;
     }
@@ -822,7 +899,7 @@ static void fill_devices(void)
     SendMessage(cb, CB_RESETCONTENT, 0, 0);
     for (i = 0; i < n; i++) {
         if (midiOutGetDevCaps(i, &caps, sizeof(caps)) != MMSYSERR_NOERROR) continue;
-        sprintf(line, "%u: %s", i, caps.szPname);
+        wsprintf(line, "%u: %s", i, caps.szPname);
         idx = (int)SendMessage(cb, CB_ADDSTRING, 0, (LPARAM)line);
         SendMessage(cb, CB_SETITEMDATA, idx, (LPARAM)i);
         /* name wins over index: Yoke indices shift when ports are added */
@@ -868,7 +945,7 @@ static void settings_from_ui(void)
         data = (DWORD)SendDlgItemMessage(g_hwnd, IDC_DEVICE, CB_GETITEMDATA, (WPARAM)sel, 0);
         if (data == MAPPER_DATA) {
             g_set.devIndex = -1;
-            strcpy(g_set.devName, "MIDI Mapper");
+            u_strlcpy(g_set.devName, "MIDI Mapper", sizeof(g_set.devName));
         } else {
             g_set.devIndex = (int)data;
             if (midiOutGetDevCaps((UINT)data, &caps, sizeof(caps)) == MMSYSERR_NOERROR)
@@ -885,40 +962,41 @@ static void settings_from_ui(void)
 static void update_status(void)
 {
     static char prev[1200];
-    char s[1200], e[MAXERRORLENGTH], *p = s;
+    char s[1200], e[MAXERRORLENGTH], e2[40], *p = s;
     struct in_addr a;
     const MpStats *m = &g_mp.st;
 
-    p += sprintf(p, "Listen : UDP %d, all interfaces\r\n", g_set.port);
-    p += sprintf(p, "This PC: %s\r\n", g_localIps);
-    p += sprintf(p, "Net    : %s\r\n", g_netMsg);
+    p += wsprintf(p, "Listen : UDP %d, all interfaces\r\n", g_set.port);
+    p += wsprintf(p, "This PC: %s\r\n", g_localIps);
+    p += wsprintf(p, "Net    : %s\r\n", g_netMsg);
     a.s_addr = (unsigned long)g_st.lastSender;
-    p += sprintf(p, "Sender : %s\r\n", g_st.lastSender ? inet_ntoa(a) : "(none yet)");
-    p += sprintf(p, "MIDI   : %s\r\n", g_midiMsg);
+    p += wsprintf(p, "Sender : %s\r\n", g_st.lastSender ? inet_ntoa(a) : "(none yet)");
+    p += wsprintf(p, "MIDI   : %s\r\n", g_midiMsg);
     if (g_set.paced)
-        p += sprintf(p, "Mode   : Paced, jitter %d ms, queued %ld\r\n",
+        p += wsprintf(p, "Mode   : Paced, jitter %d ms, queued %ld\r\n",
                      g_set.jitterMs, (long)g_st.qDepth);
     else
-        p += sprintf(p, "Mode   : Immediate (low latency)\r\n");
-    p += sprintf(p, "Packets: %lu  bytes %lu  oversize %lu\r\n",
+        p += wsprintf(p, "Mode   : Immediate (low latency)\r\n");
+    p += wsprintf(p, "Packets: %lu  bytes %lu  oversize %lu\r\n",
                  (unsigned long)g_st.packets, (unsigned long)g_st.bytes,
                  (unsigned long)g_st.truncated);
-    p += sprintf(p, "Seq hdr: lost %lu  late/dup %lu\r\n",
+    p += wsprintf(p, "Seq hdr: lost %lu  late/dup %lu\r\n",
                  (unsigned long)g_st.seqLost, (unsigned long)g_st.seqDropped);
-    p += sprintf(p, "Msgs   : short %lu  clock %lu  rt %lu  sysex %lu\r\n",
+    p += wsprintf(p, "Msgs   : short %lu  clock %lu  rt %lu  sysex %lu\r\n",
                  m->shortMsgs, m->clocks, m->realtime, m->sysex);
-    p += sprintf(p, "Dropped: bytes %lu  partial %lu  sxOvf %lu  sxAbort %lu\r\n",
+    p += wsprintf(p, "Dropped: bytes %lu  partial %lu  sxOvf %lu  sxAbort %lu\r\n",
                  m->droppedBytes, m->incomplete, m->sysexOverflow, m->sysexAborted);
-    p += sprintf(p, "Pacing : late %lu  catch-up %lu  q-full %lu\r\n",
+    p += wsprintf(p, "Pacing : late %lu  catch-up %lu  q-full %lu\r\n",
                  (unsigned long)g_st.lateResync, (unsigned long)g_st.catchUp,
                  (unsigned long)g_st.qFull);
     if (g_st.midiErrs) midiOutGetErrorText((MMRESULT)g_st.lastMidiErr, e, sizeof(e));
-    else               strcpy(e, "none");
-    sprintf(p, "MIDI errors: %lu (last: %.36s)", (unsigned long)g_st.midiErrs, e);
+    else               u_strlcpy(e, "none", sizeof(e));
+    u_strlcpy(e2, e, 37);
+    wsprintf(p, "MIDI errors: %lu (last: %s)", (unsigned long)g_st.midiErrs, e2);
 
-    if (strcmp(s, prev)) {             /* avoid flicker */
+    if (u_strcmp(s, prev)) {             /* avoid flicker */
         SetWindowText(g_hStatus, s);
-        strcpy(prev, s);
+        u_strlcpy(prev, s, sizeof(prev));
     }
 }
 
@@ -939,6 +1017,7 @@ static LRESULT CALLBACK WndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lPara
         switch (LOWORD(wParam)) {
         case IDOK:                      /* Enter key */
         case IDC_APPLY:
+            bridge_stop();              /* worker reads g_set live: stop it first */
             settings_from_ui();
             settings_save();
             bridge_start();
@@ -988,9 +1067,22 @@ int WINAPI WinMain(HINSTANCE hInst, HINSTANCE hPrev, LPSTR cmdLine, int nShow)
     RECT rc;
     DWORD style = WS_OVERLAPPED | WS_CAPTION | WS_SYSMENU | WS_MINIMIZEBOX;
     HWND hwnd;
+    HANDLE hMutex;
 
     (void)hPrev; (void)cmdLine;
     g_hInst = hInst;
+
+    /* One copy only: two would fight over the port, the .ini and the MIDI port. */
+    hMutex = CreateMutex(NULL, FALSE, "UDP2MIDI_single_instance");
+    if (hMutex && GetLastError() == ERROR_ALREADY_EXISTS) {
+        HWND other = FindWindow(APP_CLASS, NULL);
+        if (other) {
+            ShowWindow(other, SW_RESTORE);
+            SetForegroundWindow(other);
+        }
+        CloseHandle(hMutex);
+        return 0;
+    }
 
     make_ini_path();
     settings_load();
@@ -998,11 +1090,14 @@ int WINAPI WinMain(HINSTANCE hInst, HINSTANCE hPrev, LPSTR cmdLine, int nShow)
     if (WSAStartup(MAKEWORD(1, 1), &wsa) == 0) g_wsaOk = 1;
     timeBeginPeriod(1);                /* 1 ms timeGetTime / Sleep / select */
     mp_init(&g_mp, (unsigned)g_set.sysExMax, on_short, on_sysex, NULL);
-    if (!sx_alloc())
+    g_sxOk = sx_alloc();
+    if (!g_sxOk) {
+        sx_free();
         MessageBox(NULL, "Could not allocate SysEx buffers; SysEx output disabled.",
                    APP_NAME, MB_ICONWARNING);
+    }
 
-    memset(&wc, 0, sizeof(wc));
+    u_memset(&wc, 0, sizeof(wc));
     wc.lpfnWndProc   = WndProc;
     wc.hInstance     = hInst;
     wc.hIcon         = LoadIcon(NULL, IDI_APPLICATION);
@@ -1031,5 +1126,6 @@ int WINAPI WinMain(HINSTANCE hInst, HINSTANCE hPrev, LPSTR cmdLine, int nShow)
     sx_free();
     timeEndPeriod(1);
     if (g_wsaOk) WSACleanup();
+    if (hMutex) CloseHandle(hMutex);
     return (int)msg.wParam;
 }
