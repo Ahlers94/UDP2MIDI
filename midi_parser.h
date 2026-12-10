@@ -11,7 +11,7 @@
  *   - SysEx 0xF0 ... 0xF7, collected in a FIXED buffer (no malloc), so a
  *     malformed stream can never grow memory. Oversized SysEx is discarded.
  *
- * Plain C89, no OS dependencies.
+ * Plain C89, no OS dependencies, no C library calls at all.
  */
 #ifndef MIDI_PARSER_H
 #define MIDI_PARSER_H
