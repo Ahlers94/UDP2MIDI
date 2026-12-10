@@ -1,7 +1,6 @@
 /*
  * midi_parser.c -- see midi_parser.h
  */
-#include <string.h>
 #include "midi_parser.h"
 
 /* Number of data bytes after a status byte, or 0xFF for undefined statuses. */
@@ -49,10 +48,14 @@ void mp_set_sysex_limit(MidiParser *p, unsigned int limit)
 void mp_init(MidiParser *p, unsigned int sysExLimit,
              MpShortFn onShort, MpSysExFn onSysEx, void *user)
 {
-    memset(p, 0, sizeof(*p));
+    /* No memset: the 8 KB SysEx buffer needs no clearing and this file
+       uses no C library at all. */
     p->onShort = onShort;
     p->onSysEx = onSysEx;
     p->user    = user;
+    p->data[0] = p->data[1] = 0;
+    mp_reset(p);
+    mp_clear_stats(p);
     mp_set_sysex_limit(p, sysExLimit);
 }
 
@@ -68,7 +71,14 @@ void mp_reset(MidiParser *p)
 
 void mp_clear_stats(MidiParser *p)
 {
-    memset(&p->st, 0, sizeof(p->st));
+    p->st.shortMsgs = 0;
+    p->st.clocks = 0;
+    p->st.realtime = 0;
+    p->st.sysex = 0;
+    p->st.droppedBytes = 0;
+    p->st.incomplete = 0;
+    p->st.sysexOverflow = 0;
+    p->st.sysexAborted = 0;
 }
 
 void mp_byte(MidiParser *p, unsigned char b)
